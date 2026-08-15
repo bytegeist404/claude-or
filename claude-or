@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Launch Claude Code against OpenRouter's Anthropic-compatible endpoint.
+
+Reads the "env" block out of a settings JSON file and applies it to the claude
+process only -- nothing is exported into the calling shell.  Also strips
+"primaryApiKey" from ~/.claude.json, since Claude Code refuses to run when the
+key is supplied by both login state and settings/env; the key is put back
+automatically once claude exits.
+
+The settings file is looked up in this order:
+
+  1. $CLAUDE_OR_SETTINGS              (explicit path)
+  2. ~/.config/claude-or/settings.json
+  3. <dir of this script>/settings.json
+  4. <dir of this script>/openrouter.settings.local.json   (legacy name)
+
+The model list context-length cache lives in $XDG_CACHE_HOME/claude-or/
+(usually ~/.cache/claude-or/).
+
+Usage:
+  claude-or [options] [--] [claude args...]
+  CLAUDE_OR_SETTINGS=/path/to.json claude-or
+  CLAUDE_OR_MODEL=vendor/model claude-or
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+BUNDLE_DIR = os.path.dirname(os.path.realpath(__file__))
+
+CONFIG_CANDIDATES = [
+    os.path.expanduser("~/.config/claude-or/settings.json"),
+    os.path.join(BUNDLE_DIR, "settings.json"),
+    # legacy name from when script and settings shipped as one bundle
+    os.path.join(BUNDLE_DIR, "openrouter.settings.local.json"),
+]
+
+
+def find_settings():
+    if os.environ.get("CLAUDE_OR_SETTINGS"):
+        return os.environ["CLAUDE_OR_SETTINGS"]
+    for c in CONFIG_CANDIDATES:
+        if os.path.exists(c):
+            return c
+    return CONFIG_CANDIDATES[0]  # nothing found; load_config() reports all paths
+
+
+SETTINGS = find_settings()
+CLAUDE_JSON = os.path.expanduser("~/.claude.json")
+BACKUP = CLAUDE_JSON + ".primaryApiKey.bak"
+MODELS_URL = "https://openrouter.ai/api/v1/models"
+
+
+def _cache_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    d = os.path.join(base, "claude-or")
+    try:
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "context-lengths.cache.json")
+    except OSError:
+        return os.path.join(BUNDLE_DIR, "context-lengths.cache.json")
+
+
+CTX_CACHE = _cache_path()
+
+# Every knob Claude Code reads to pick a model.  --model fills all of them;
+# the per-tier flags below override individual entries afterwards.
+TIERS = {
+    "model": "ANTHROPIC_MODEL",
+    "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "fable": "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "fast": "ANTHROPIC_DEFAULT_FAST_MODEL",
+    "subagent": "CLAUDE_CODE_SUBAGENT_MODEL",
+}
+
+HELP = """claude-or -- run Claude Code against OpenRouter
+
+usage: claude-or [options] [--] [claude args...]
+
+model selection
+  -m, --model M      use M for every tier (default: config "default_model")
+      --opus M       override just the opus tier   (same for --sonnet,
+      --sonnet M     --haiku, --fast, --subagent)
+      --set-default M  write M into the config as the new default, then exit
+
+models
+  -l, --list [Q]     list free tool-capable OpenRouter models matching Q
+      --all          with --list: include paid models too
+  -a, --aliases      show the aliases defined in the config
+
+api key
+  -r, --restore      put primaryApiKey back into ~/.claude.json, then exit
+      --no-restore   leave the key stripped after claude exits
+
+  -n, --dry-run      print the env that would be applied, don't run claude
+  -h, --help         this text
+
+settings file lookup:
+  1. $CLAUDE_OR_SETTINGS
+  2. ~/.config/claude-or/settings.json
+  3. <dir of this script>/settings.json
+
+Copy openrouter.settings.json.example to one of these paths and enter
+your OpenRouter API key.  An alias may be used anywhere a model is
+expected.  CLAUDE_OR_MODEL overrides the default model.
+
+The key is stripped before claude starts and put back when it exits, so -r is
+only needed after a crash.  The model's real context window is looked up from
+OpenRouter (cached) and passed as CLAUDE_CODE_MAX_CONTEXT_TOKENS, otherwise
+Claude Code would assume 200k for models it doesn't know.
+"""
+
+
+def die(msg, code=1):
+    print("claude-or: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def note(msg):
+    sys.stdout.flush()  # keep our stderr notes in order with piped stdout
+    print("claude-or: " + msg, file=sys.stderr)
+
+
+# --------------------------------------------------------------------------
+# config
+
+
+def load_config():
+    try:
+        with open(SETTINGS) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        tried = (
+            [SETTINGS]
+            if os.environ.get("CLAUDE_OR_SETTINGS")
+            else CONFIG_CANDIDATES
+        )
+        die(
+            "no settings file found, looked for:\n"
+            + "\n".join("           %s" % c for c in tried)
+            + "\n           copy openrouter.settings.json.example to one of these paths"
+        )
+    except json.JSONDecodeError as e:
+        die("settings file is not valid JSON (%s): %s" % (SETTINGS, e))
+    if not isinstance(cfg.get("env"), dict) or not cfg["env"]:
+        die('no "env" entries in %s' % SETTINGS)
+    return cfg
+
+
+def save_config(cfg):
+    tmp = SETTINGS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SETTINGS)
+
+
+def resolve(name, cfg):
+    """Map an alias to a model id; pass anything else through untouched."""
+    return cfg.get("aliases", {}).get(name, name)
+
+
+def default_model(cfg):
+    return (
+        os.environ.get("CLAUDE_OR_MODEL")
+        or cfg.get("default_model")
+        # back-compat: older configs pinned the model inside the env block
+        or cfg["env"].get("ANTHROPIC_MODEL")
+    )
+
+
+# --------------------------------------------------------------------------
+# ~/.claude.json surgery
+
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def write_json_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)  # never leaves a half-written .claude.json
+
+
+def strip_key():
+    """Remove primaryApiKey, stashing it so it can be restored later."""
+    if not os.path.exists(CLAUDE_JSON):
+        return
+    d = read_json(CLAUDE_JSON)
+    key = d.pop("primaryApiKey", None)
+    if key is None:
+        return  # already clean -- and don't clobber an existing backup
+    with open(BACKUP, "w") as f:
+        json.dump({"primaryApiKey": key}, f)
+    os.chmod(BACKUP, 0o600)
+    write_json_atomic(CLAUDE_JSON, d)
+    note("removed primaryApiKey (saved to %s)" % BACKUP)
+
+
+def restore_key(quiet=False):
+    if not os.path.exists(BACKUP):
+        if not quiet:
+            die("no backup at %s" % BACKUP)
+        return
+    key = read_json(BACKUP)["primaryApiKey"]
+    d = read_json(CLAUDE_JSON) if os.path.exists(CLAUDE_JSON) else {}
+    if d.get("primaryApiKey") == key:
+        if not quiet:  # e.g. a concurrent session already restored it
+            note("primaryApiKey is already in place")
+        return
+    d["primaryApiKey"] = key
+    write_json_atomic(CLAUDE_JSON, d)
+    if not quiet:
+        note("restored primaryApiKey into %s" % CLAUDE_JSON)
+
+
+# --------------------------------------------------------------------------
+# model listing
+
+
+def fetch_models(timeout=20):
+    with urllib.request.urlopen(MODELS_URL, timeout=timeout) as r:
+        data = json.load(r)["data"]
+    # Every fetch refreshes the context-length cache used by context_for().
+    try:
+        with open(CTX_CACHE, "w") as f:
+            json.dump({m["id"]: m.get("context_length") or 0 for m in data}, f)
+    except OSError:
+        pass
+    return data
+
+
+def context_for(model):
+    """Context window of `model`, or None if OpenRouter can't be reached.
+
+    Claude Code assumes 200k for models it doesn't know, which would
+    auto-compact a 1M-context model four times too early.
+    """
+    try:
+        with open(CTX_CACHE) as f:
+            cache = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        cache = {}
+    if model not in cache:
+        try:
+            fetch_models(timeout=10)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return None
+        try:
+            with open(CTX_CACHE) as f:
+                cache = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
+    return cache.get(model) or None
+
+
+def list_models(query, include_paid):
+    try:
+        data = fetch_models()
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        die("could not reach OpenRouter: %s" % e)
+
+    rows = []
+    for m in data:
+        price = m.get("pricing") or {}
+        free = price.get("prompt") == "0" and price.get("completion") == "0"
+        if not free and not include_paid:
+            continue
+        # Claude Code cannot work without tool calling.
+        if "tools" not in (m.get("supported_parameters") or []):
+            continue
+        if query and query.lower() not in (m["id"] + " " + m.get("name", "")).lower():
+            continue
+        rows.append((m["id"], m.get("context_length") or 0, m.get("name", "")))
+
+    if not rows:
+        die("no matching tool-capable models" + (" for %r" % query if query else ""))
+    rows.sort(key=lambda r: -r[1])
+    note("%d model(s)%s" % (len(rows), "" if include_paid else ", free + tools only"))
+    width = max(len(r[0]) for r in rows)
+    for mid, ctx, name in rows:
+        print("%-*s  %9s  %s" % (width, mid, "{:,}".format(ctx), name))
+
+
+# --------------------------------------------------------------------------
+# argument parsing
+#
+# Our own flags are consumed from the front of the command line; the first
+# token we don't recognise (or anything after `--`) belongs to claude.  That
+# keeps claude's own flags from being swallowed or misread.
+
+
+def parse_args(argv, cfg):
+    overrides = {}
+    action = None
+    action_arg = None
+    include_paid = False
+    auto_restore = True
+    dry_run = False
+
+    def value_for(flag, rest):
+        if not rest:
+            die("%s needs a model argument" % flag)
+        return rest.pop(0)
+
+    rest = list(argv)
+    while rest:
+        a = rest[0]
+        if a == "--":
+            rest.pop(0)
+            break
+        if not a.startswith("-"):
+            break
+
+        if a in ("-h", "--help"):
+            print(HELP, end="")
+            sys.exit(0)
+        elif a in ("-r", "--restore"):
+            rest.pop(0)
+            action = "restore"
+        elif a in ("-a", "--aliases"):
+            rest.pop(0)
+            action = "aliases"
+        elif a in ("-l", "--list"):
+            rest.pop(0)
+            action = "list"
+            if rest and not rest[0].startswith("-"):
+                action_arg = rest.pop(0)
+        elif a == "--all":
+            rest.pop(0)
+            include_paid = True
+        elif a == "--set-default":
+            rest.pop(0)
+            action = "set-default"
+            action_arg = value_for("--set-default", rest)
+        elif a == "--no-restore":
+            rest.pop(0)
+            auto_restore = False
+        elif a in ("-n", "--dry-run"):
+            rest.pop(0)
+            dry_run = True
+        elif a in ("-m", "--model"):
+            rest.pop(0)
+            overrides["model"] = resolve(value_for(a, rest), cfg)
+        elif a.lstrip("-") in TIERS and a.startswith("--"):
+            tier = a.lstrip("-")
+            rest.pop(0)
+            overrides[tier] = resolve(value_for(a, rest), cfg)
+        else:
+            break  # not ours -- hand this and everything after it to claude
+
+    return {
+        "overrides": overrides,
+        "action": action,
+        "action_arg": action_arg,
+        "include_paid": include_paid,
+        "auto_restore": auto_restore,
+        "dry_run": dry_run,
+        "claude_args": rest,
+    }
+
+
+# --------------------------------------------------------------------------
+
+
+def build_env(cfg, overrides):
+    env = dict(os.environ)
+    for k, v in cfg["env"].items():
+        env[k] = str(v)
+
+    model = overrides.get("model") or resolve(default_model(cfg) or "", cfg)
+    if not model:
+        die('no model: pass -m MODEL or set "default_model" in %s' % SETTINGS)
+    for var in TIERS.values():
+        env[var] = model
+    for tier, value in overrides.items():
+        if tier != "model":
+            env[TIERS[tier]] = value
+
+    keys = list(cfg["env"]) + list(TIERS.values())
+    # Only guess the window if neither the config nor the shell pinned one.
+    if "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in cfg["env"] and not os.environ.get(
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS"
+    ):
+        ctx = context_for(model)
+        if ctx:
+            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(ctx)
+            keys.append("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+
+    applied = {k: env[k] for k in keys}
+    return env, applied, model
+
+
+def run_claude(env, claude_args, auto_restore):
+    if shutil.which("claude") is None:
+        die("claude not found on PATH")
+
+    strip_key()
+    if not auto_restore:
+        os.execvpe("claude", ["claude"] + claude_args, env)  # never returns
+
+    proc = subprocess.Popen(["claude"] + claude_args, env=env)
+    # Ctrl-C reaches claude directly (same foreground process group); if we
+    # also died on it we'd skip the restore below.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, lambda *_: proc.terminate())
+    try:
+        rc = proc.wait()
+    finally:
+        restore_key(quiet=True)
+    sys.exit(rc if rc >= 0 else 128 - rc)
+
+
+def main():
+    argv = sys.argv[1:]
+
+    # --help and --restore must work even if the settings file is missing.
+    if argv and argv[0] in ("-h", "--help"):
+        print(HELP, end="")
+        return
+    if argv and argv[0] in ("-r", "--restore"):
+        restore_key()
+        return
+
+    cfg = load_config()
+    opts = parse_args(argv, cfg)
+    action = opts["action"]
+
+    if action == "restore":
+        restore_key()
+        return
+    if action == "aliases":
+        aliases = cfg.get("aliases") or {}
+        if not aliases:
+            note('no "aliases" defined in %s' % SETTINGS)
+            return
+        width = max(len(k) for k in aliases)
+        for name in sorted(aliases):
+            marker = "*" if aliases[name] == resolve(default_model(cfg), cfg) else " "
+            print("%s %-*s  %s" % (marker, width, name, aliases[name]))
+        return
+    if action == "list":
+        list_models(opts["action_arg"], opts["include_paid"])
+        return
+    if action == "set-default":
+        cfg["default_model"] = resolve(opts["action_arg"], cfg)
+        # Older configs pinned the model in env, which would shadow this.
+        for var in TIERS.values():
+            cfg["env"].pop(var, None)
+        save_config(cfg)
+        note("default model is now %s" % cfg["default_model"])
+        return
+
+    env, applied, model = build_env(cfg, opts["overrides"])
+    note("model %s (%d env vars from %s)" % (model, len(applied), SETTINGS))
+    if opts["dry_run"]:
+        for k in sorted(applied):
+            secret = k.endswith(("_AUTH_TOKEN", "_API_KEY", "_SECRET"))
+            print("%s=%s" % (k, "<hidden>" if secret else applied[k]))
+        return
+    run_claude(env, opts["claude_args"], opts["auto_restore"])
+
+
+if __name__ == "__main__":
+    main()

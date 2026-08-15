@@ -1,0 +1,9 @@
+# Real settings files contain API keys -- only *.example may be committed.
+settings.json
+*.local.json
+
+# Generated at runtime.
+context-lengths.cache.json
+__pycache__/
+*.pyc
+*.tmp
